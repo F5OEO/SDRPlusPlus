@@ -62,7 +62,12 @@ int iio_device_reg_write(iio_device*, uint32_t addr, uint32_t value) {
     }
     return 0;
 }
-int iio_device_set_kernel_buffers_count(const iio_device*, unsigned) { return 0; }
+static unsigned requested;
+int iio_device_set_kernel_buffers_count(const iio_device*, unsigned count) {
+    requested = count;
+    fprintf(stderr, "fixture requested=%u\n", count);
+    return count == 16 && std::getenv("PLUTO_FIXTURE_REJECT16") ? -1 : 0;
+}
 ssize_t iio_channel_attr_write(const iio_channel*, const char*, const char*) { return 0; }
 int iio_channel_attr_write_bool(const iio_channel*, const char*, bool) { return 0; }
 int iio_channel_attr_write_double(const iio_channel*, const char*, double) { return 0; }
@@ -74,6 +79,7 @@ void iio_channel_enable(iio_channel* c) { c->enabled = true; }
 void iio_channel_disable(iio_channel* c) { c->enabled = false; }
 
 iio_buffer* iio_device_create_buffer(const iio_device*, size_t words, bool) {
+    if (requested == 16 && std::getenv("PLUTO_FIXTURE_FAIL16")) return nullptr;
     latched = std::getenv("PLUTO_FIXTURE_STARTUP") != nullptr;
     injectLater = std::getenv("PLUTO_FIXTURE_LATER") != nullptr;
     mask = 0;
@@ -103,6 +109,8 @@ ssize_t iio_buffer_refill(iio_buffer*) {
         }
         if (Clock::now() - epoch > std::chrono::milliseconds(2400)) return -5;
     }
+    if (!position && std::getenv("PLUTO_FIXTURE_DELAY"))
+        std::this_thread::sleep_for(std::chrono::milliseconds(125));
     double bytesPerSample = step;
     if (mask == 2) {
         constexpr unsigned period = 262144 * 3 + 24;

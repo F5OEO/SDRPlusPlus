@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cstdio>
 #include <thread>
+#include <random>
 #include <vector>
 
 struct IQ { float i, q; };
@@ -52,6 +53,33 @@ int main() {
         assert(!decoder.locked && decoder.discontinuities == 2);
         decoder.decode(marker, 24, out);
         assert(decoder.locked && decoder.markers == 4);
+    }
+
+    // Compare dispatch and portable decoding through long runs, split markers,
+    // a counter jump, and a missing byte that forces byte-wise reacquisition.
+    std::mt19937 rng(1701);
+    for (bool legacy : {false, true}) {
+        std::vector<uint8_t> input;
+        marker[19] = legacy ? 0x24 : 0x25;
+        for (int frame = 0; frame < 5; ++frame) {
+            marker[20] = frame + (frame >= 2);
+            input.insert(input.end(), marker, marker + 24);
+            for (int k = legacy ? 24 : 0; k < 3 * 262144; ++k)
+                input.push_back(static_cast<uint8_t>(rng()));
+            if (frame == 2) input.pop_back();
+        }
+        pluto::Cs12 scalar(false), dispatched;
+        std::vector<IQ> a(65544), b(65544);
+        for (size_t pos = 0; pos < input.size();) {
+            size_t len = std::min<size_t>(1 + rng() % 196608, input.size() - pos);
+            size_t n = scalar.decode(input.data() + pos, len, a.data());
+            size_t m = dispatched.decode(input.data() + pos, len, b.data());
+            assert(n == m && !std::memcmp(a.data(), b.data(), n * sizeof(IQ)));
+            assert(scalar.markers == dispatched.markers && scalar.locked == dispatched.locked);
+            assert(scalar.discontinuities == dispatched.discontinuities);
+            pos += len;
+        }
+        assert(dispatched.locked && dispatched.discontinuities > 0);
     }
 
     // Repeated wrap, ordered delivery, draining, and closure with all slots full.

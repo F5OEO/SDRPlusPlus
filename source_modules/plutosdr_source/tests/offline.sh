@@ -19,7 +19,7 @@ cat > "$root/config.json" <<JSON
 JSON
 echo '{"Radio":{"selectedDemodId":1,"WFM":{"bandwidth":150000.0}}}' > "$root/radio_config.json"
 cat > "$root/plutosdr_source_config.json" <<JSON
-{"device":"LibreSDR fixture","devices":{"LibreSDR fixture":{"samplerate":$3,"iqmode":"$2","rfinput":"${5:-rx1}"}}}
+{"device":"LibreSDR fixture","devices":{"LibreSDR fixture":{"kernelBuffers":${PLUTO_FIXTURE_BUFFERS:-16},"samplerate":$3,"iqmode":"$2","rfinput":"${5:-rx1}"}}}
 JSON
 ulimit -c 0
 env -u WAYLAND_DISPLAY XDG_SESSION_TYPE=x11 xvfb-run -a bash -ec '

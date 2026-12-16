@@ -18,6 +18,20 @@ def check(path, mode, rate, input_name, minimum):
             for line in text.splitlines() if f"PlutoRX {mode} target={rate} " in line]
     if len(rows) < 4:
         raise SystemExit("Too few reports")
+    requested = int(os.getenv("PLUTO_FIXTURE_BUFFERS", "16"))
+    fallback = requested == 16 and any(k in os.environ for k in
+                                       ("PLUTO_FIXTURE_REJECT16", "PLUTO_FIXTURE_FAIL16"))
+    calls = [int(x) for x in re.findall(r"fixture requested=(\d+)", text)]
+    if calls != ([16, 8] if fallback else [requested]):
+        raise SystemExit("Incorrect kernel buffer negotiation")
+    for row in rows:
+        if int(row["buffers"]) != (8 if fallback else requested):
+            raise SystemExit("Incorrect reported buffer count")
+        if not (int(row["refills"]) > 0 and 0 <= float(row["avg_ms"]) <= float(row["peak_ms"])):
+            raise SystemExit("Invalid timing statistics")
+    if "PLUTO_FIXTURE_DELAY" in os.environ:
+        if float(rows[0]["peak_ms"]) < 124 or not int(rows[0]["slow"]):
+            raise SystemExit("Injected slow refill missing")
     first, last = rows[2], rows[-1]
     duration = float(last["elapsed"]) - float(first["elapsed"])
     if duration < minimum:

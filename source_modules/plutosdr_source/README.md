@@ -74,3 +74,29 @@ PLUTO_FIXTURE_LATER=1 for another flag after 1.3 seconds, or
 PLUTO_FIXTURE_STUCK=1 to simulate unsuccessful clears. The offline checker
 expects a clean run by default. For injected flags pass the same environment
 variables to both offline.sh and check.py.
+
+## Buffer depth and timing
+
+With reception stopped, select **Request 16 IIO buffers** (default) or clear it
+to request 8. The preference is saved per device. If the 16-buffer request or
+open fails, the source retries with 8. The displayed value reflects the accepted
+request. A backend that rejects both requests uses its default (logged as 0).
+Actual hardware depth and loss depend on the backend. A larger queue may add
+latency and requires more device memory.
+
+Each PlutoRX interval includes the buffer count, number of refills, average
+and peak milliseconds inside iio_buffer_refill, a slow count for calls taking
+over twice the nominal payload duration, and peak status polling time in ms.
+The UI shows the last interval's peak. A delayed refill can include network
+and device delays as well as local scheduling. The timing cannot isolate them.
+
+On x86-64 with GCC or Clang, framed CS12 selects AVX2 at runtime when supported.
+Other builds use the scalar implementation. Only complete, synchronized bursts
+enter the vector loop. The raw queue owns a copy because libiio can overwrite
+the buffer on the next refill. The SDR++ frame ring exchanges its ready buffer
+with the output allocation to avoid copying the expanded float IQ again.
+
+Use PLUTO_FIXTURE_REJECT16=1 or PLUTO_FIXTURE_FAIL16=1 to test failure at
+request or open, PLUTO_FIXTURE_BUFFERS=8 for the explicit smaller setting,
+and PLUTO_FIXTURE_DELAY=1 to inject a 125 ms first refill. Pass these to both
+offline.sh and check.py.
