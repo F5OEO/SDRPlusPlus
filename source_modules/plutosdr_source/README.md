@@ -1,0 +1,59 @@
+# Tezuka PlutoSDR receive modes
+
+Choose the RF input and IQ mode before starting reception. Both selections are saved per device.
+Use CS16 for stock firmware. Packed modes require matching logic on the device. A model name or an
+IIO scan result alone cannot confirm support.
+
+| Wire mode | Channels within one RX pair | Bytes per complex sample | Example payload |
+| --- | --- | ---: | ---: |
+| CS16 | I and Q | 4 | 28 MS/s at 112 MB/s |
+| CS8 | I | 2 | 56 MS/s at 112 MB/s |
+| CS12 (framed) | Q | 3 plus framing | 37 MS/s at about 111 MB/s |
+
+CS12 expects a 24-byte sync burst every 262144 samples. The decoder waits for a marker before
+publishing samples. The legacy marker ending in 0x24 replaces eight samples, so the decoder repeats
+the last sample eight times. The additive marker ending in 0x25 inserts metadata without replacing
+samples. Streams without markers stay unlocked. A missing marker, a counter jump, a change of
+framing or an unexpected frame length increments the discontinuity count. This counts events,
+not the number of missing samples.
+
+## Interpreting performance
+
+A reader copies completed IIO refills into three preallocated slots. A second thread converts IQ
+and hands up to 65536 samples at a time to SDR++. A full queue blocks the reader. A short read
+publishes only the valid data, and an invalid refill stops the worker. Stop and restart the receiver
+after an error. DMA and gain status are sampled at most twice a second.
+
+The PlutoRX log records cumulative raw bytes, samples handed to SDR++, short reads, waits for a
+free slot, observed DMA overflow flags, sync markers and discontinuities. The displayed MS/s is the
+delivery rate over the last reporting interval. For a longer window divide the difference in
+delivered counts by the difference in elapsed seconds. The target is the requested rate.
+Hardware flags can coalesce. A clean CS8 counter alone cannot prove sample continuity.
+
+## Offline tests
+
+The unit test needs a C++17 compiler. The GUI test needs a staged Linux installation built against
+libiio 0.26, its development headers, X11 development headers, Xvfb, xauth, Bash and Python 3.
+Pass the installation prefix containing bin/sdrpp and lib/sdrpp/plugins. Run from this directory.
+
+```sh
+g++ -std=c++17 -O1 -g -pthread -fsanitize=address,undefined tests/packed_iq.cpp -o /tmp/pluto-test
+/tmp/pluto-test
+tests/offline.sh "$prefix" cs8 56000000 78 rx1 >cs8.log 2>&1
+python3 tests/check.py cs8.log cs8 56000000 rx1 60
+tests/offline.sh "$prefix" cs12 39300000 78 rx1 >cs12.log 2>&1
+python3 tests/check.py cs12.log cs12 39300000 rx1 60
+```
+
+The runner uses a private configuration, a paced libiio test library, WFM with a null sink,
+a 65536-point FFT at 20 Hz and a virtual display. It checks library resolution before launching.
+The last argument selects rx1 or rx2. The checker uses the third report as the start of the
+measurement window, requires the specified minimum duration, checks the scan mask, and allows
+0.5% rate error. It reports queue waits separately. The fixture can catch up after delays.
+Set PLUTO_FIXTURE_FAULT=1 for a separate negative test that starts with a half refill and ends
+with error -5. Expect a single short read, an error log, no further deliveries and clean exit.
+
+Live testing additionally needs an independent continuity check with a known test pattern or
+sample counter, measured transport throughput and an audio sink check. Record the board image,
+firmware, link, rate, format, DSP settings and duration. An offline pass does not test the board,
+the network, the physical audio path or the sustained rate of iiod.
