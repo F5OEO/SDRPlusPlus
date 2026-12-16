@@ -2,6 +2,7 @@
 // No sockets or device handles. A wall clock paces a repeatable byte stream.
 #include <iio.h>
 #include <cassert>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -42,10 +43,24 @@ iio_channel* iio_device_find_channel(const iio_device*, const char* name, bool) 
 }
 int iio_device_debug_attr_read_longlong(const iio_device*, const char*, long long* value) { *value = 1; return 0; }
 int iio_device_debug_attr_write_longlong(const iio_device*, const char*, long long) { return 0; }
-static bool latched, injectLater;
+static bool latched, injectLater, opened, checkedStartup;
+static std::thread::id reader;
+static std::atomic<unsigned> refills{0};
 int iio_device_reg_read(iio_device*, uint32_t addr, uint32_t* value) {
     *value = 0;
     if (addr == 0x80000088) {
+        if (opened && checkedStartup) {
+            assert(std::this_thread::get_id() != reader);
+            if (std::getenv("PLUTO_FIXTURE_SLOW_POLL")) {
+                unsigned start = refills.load();
+                std::this_thread::sleep_for(std::chrono::milliseconds(125));
+                fprintf(stderr, "fixture concurrent_refills=%u\n", refills.load() - start);
+            }
+        }
+        else if (opened) {
+            assert(!refills.load());
+            checkedStartup = true;
+        }
         if (injectLater && Clock::now() - epoch >= std::chrono::milliseconds(1300)) {
             latched = true;
             injectLater = false;
@@ -65,6 +80,7 @@ int iio_device_reg_write(iio_device*, uint32_t addr, uint32_t value) {
 static unsigned requested;
 int iio_device_set_kernel_buffers_count(const iio_device*, unsigned count) {
     requested = count;
+    latched = std::getenv("PLUTO_FIXTURE_STALE") != nullptr;
     fprintf(stderr, "fixture requested=%u\n", count);
     return count == 16 && std::getenv("PLUTO_FIXTURE_REJECT16") ? -1 : 0;
 }
@@ -80,7 +96,11 @@ void iio_channel_disable(iio_channel* c) { c->enabled = false; }
 
 iio_buffer* iio_device_create_buffer(const iio_device*, size_t words, bool) {
     if (requested == 16 && std::getenv("PLUTO_FIXTURE_FAIL16")) return nullptr;
-    latched = std::getenv("PLUTO_FIXTURE_STARTUP") != nullptr;
+    reader = std::this_thread::get_id();
+    refills = 0;
+    opened = true;
+    checkedStartup = false;
+    latched = latched || std::getenv("PLUTO_FIXTURE_STARTUP") != nullptr;
     injectLater = std::getenv("PLUTO_FIXTURE_LATER") != nullptr;
     mask = 0;
     for (int i = 0; i < 4; ++i) if (channels[i].enabled) mask |= 1 << i;
@@ -97,9 +117,11 @@ iio_buffer* iio_device_create_buffer(const iio_device*, size_t words, bool) {
 ptrdiff_t iio_buffer_step(const iio_buffer*) { return step; }
 void* iio_buffer_start(const iio_buffer*) { return data.data(); }
 void iio_buffer_cancel(iio_buffer*) {}
-void iio_buffer_destroy(iio_buffer*) {}
+void iio_buffer_destroy(iio_buffer*) { opened = injectLater = false; }
 
 ssize_t iio_buffer_refill(iio_buffer*) {
+    assert(checkedStartup && reader == std::this_thread::get_id());
+    ++refills;
     // A real source can return fewer bytes than requested or fail outright.
     // In fault mode exercise one half block, then terminate after two reports.
     if (std::getenv("PLUTO_FIXTURE_FAULT")) {

@@ -12,6 +12,9 @@
 #include <regex>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include "packed_iq.h"
 #include "rx_queue.h"
 
@@ -382,7 +385,7 @@ private:
         _this->rate = 0;
         _this->delivered = 0;
         _this->markers = _this->gaps = _this->overflows = 0;
-        _this->startupOverflow = _this->overflow = _this->overgain = -1;
+        _this->beforeOpen = _this->baseline = _this->startupOverflow = _this->overflow = _this->overgain = -1;
         _this->running = true;
         _this->workerThread = std::thread(&PlutoSDRSourceModule::worker, _this);
         flog::info("PlutoSDRSourceModule '{0}': Start!", _this->name);
@@ -555,8 +558,10 @@ private:
                 buffers == 16 ? "16" : buffers == 8 ? "8" : "default", _this->peakRefillMs.load());
             SmGui::Text(text);
         }
-        int startup = _this->startupOverflow;
-        SmGui::Text(startup < 0 ? "Startup overflow: unknown" : startup ? "Startup overflow: 1" : "Startup overflow: 0");
+        auto flag = [](int v) { return v < 0 ? "?" : v ? "1" : "0"; };
+        snprintf(text, sizeof(text), "Overflow before open %s | After clear %s | After open %s",
+            flag(_this->beforeOpen), flag(_this->baseline), flag(_this->startupOverflow));
+        SmGui::Text(text);
         int status = _this->overflow, gain = _this->overgain;
         if (status < 0) SmGui::Text("Buffer: unknown");
         else SmGui::TextColored(status ? ImVec4(1,0,0,1) : ImVec4(0,1,0,1), status ? "Buffer: overflow" : "Buffer: nominal");
@@ -609,21 +614,42 @@ private:
         queue.close(); // wake a producer blocked on a full queue during Stop
     }
 
-    // Snapshot the sticky DMA flag before the first refill. A set bit here
-    // may predate capture. Never count the same latch twice if clearing fails.
-    void sampleOverflow(bool startup) {
+    static constexpr uint32_t dmaStatus = 0x80000088;
+    static constexpr uint32_t overflowBit = 4;
+
+    int readOverflow() {
         uint32_t value = 0;
-        if (iio_device_reg_read(dev, 0x80000088, &value) != 0) {
+        if (iio_device_reg_read(dev, dmaStatus, &value) != 0) return -1;
+        return (value & overflowBit) != 0;
+    }
+
+    iio_buffer* openRxBuffer(size_t words) {
+        // Establish a fresh baseline for every attempt, including the 8-slot retry.
+        int before = readOverflow();
+        int cleared = before;
+        if (before != 0) {
+            cleared = iio_device_reg_write(dev, dmaStatus, overflowBit) == 0 ? readOverflow() : -1;
+        }
+        beforeOpen = before;
+        baseline = cleared;
+        clearPending = cleared != 0;
+        auto* buffer = iio_device_create_buffer(dev, words, false);
+        if (buffer) sampleOverflow(true);
+        return buffer;
+    }
+
+    void sampleOverflow(bool startup) {
+        int set = readOverflow();
+        if (set < 0) {
             overflow = -1;
             return;
         }
-        bool set = (value & 4) != 0;
         if (startup) startupOverflow = set;
         else {
             overflow = set;
             if (set && !clearPending) ++overflows;
         }
-        clearPending = set && iio_device_reg_write(dev, 0x80000088, 4) != 0;
+        clearPending = set && iio_device_reg_write(dev, dmaStatus, overflowBit) != 0;
         if (clearPending) overflow = -1;
     }
 
@@ -655,13 +681,13 @@ private:
         // Some backends accept the count but fail allocation on open.
         iio_buffer* buffer = nullptr;
         if (deepBuffers && iio_device_set_kernel_buffers_count(dev, 16) == 0) {
-            buffer = iio_device_create_buffer(dev, words, false);
+            buffer = openRxBuffer(words);
             if (buffer) kernelBuffers = 16;
         }
         if (!buffer) {
             if (deepBuffers) flog::warn("PlutoSDR: 16 IIO buffers unavailable, retrying with 8");
             kernelBuffers = iio_device_set_kernel_buffers_count(dev, 8) == 0 ? 8 : 0;
-            buffer = iio_device_create_buffer(dev, words, false);
+            buffer = openRxBuffer(words);
         }
         if (!buffer || iio_buffer_step(buffer) != (ptrdiff_t)step) {
             failed = true;
@@ -674,19 +700,35 @@ private:
 
         flog::info("PlutoSDR kernel_buffers={} block_bytes={} decoder={}", kernelBuffers.load(),
             capacity, iqmodeId != 2 ? "VOLK" : pluto::Cs12::supportsAvx2() ? "AVX2" : "scalar");
-        clearPending = false;
-        sampleOverflow(true);
-        flog::info("PlutoSDR startup overflow={} clear_pending={}", startupOverflow.load(), (int)clearPending);
+        flog::info("PlutoSDR startup pre_open={} baseline={} overflow={} clear_pending={}",
+            beforeOpen.load(), baseline.load(), startupOverflow.load(), (int)clearPending.load());
         {
             std::lock_guard<std::mutex> guard(bufferMutex);
             activeBuffer = buffer;
         }
         std::thread consumer(&PlutoSDRSourceModule::consume, this, std::ref(queue));
+        // Keep synchronous control transactions out of the refill path. The
+        // mutex protects only the timer and statistics, never an IIO operation.
+        std::mutex statusMutex;
+        std::condition_variable statusWake;
+        bool done = false;
+        double peakPollMs = 0;
+        std::thread statusThread([&] {
+            std::unique_lock<std::mutex> lock(statusMutex);
+            while (!statusWake.wait_for(lock, std::chrono::milliseconds(500), [&] { return done; })) {
+                lock.unlock();
+                auto begin = Clock::now();
+                pollStatus();
+                double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                lock.lock();
+                peakPollMs = std::max(peakPollMs, ms);
+            }
+        });
         uint64_t bytes = 0, shorts = 0, previous = 0;
         unsigned refills = 0, slow = 0;
-        double sumMs = 0, maxMs = 0, pollMs = 0;
+        double sumMs = 0, maxMs = 0;
         const double budgetMs = 1000.0 * capacity / (samplerate * (iqmodeId == 2 ? 3.0 : step));
-        auto startTime = Clock::now(), report = startTime, poll = startTime;
+        auto startTime = Clock::now(), report = startTime;
         while (running) {
             auto* slot = queue.acquire();
             if (!slot || !running) break;
@@ -708,31 +750,38 @@ private:
             queue.publish(n);
             bytes += n;
             auto now = Clock::now();
-            if (now - poll >= std::chrono::milliseconds(500)) {
-                pollStatus();
-                poll = Clock::now();
-                pollMs = std::max(pollMs, std::chrono::duration<double, std::milli>(poll - now).count());
-            }
             double seconds = std::chrono::duration<double>(now - report).count();
             if (seconds >= 1.0) {
                 uint64_t total = delivered.load();
                 rate = (total - previous) / (seconds * 1e6);
                 previous = total;
                 report = now;
+                double pollMs;
+                {
+                    std::lock_guard<std::mutex> guard(statusMutex);
+                    pollMs = peakPollMs;
+                    peakPollMs = 0;
+                }
                 peakRefillMs = maxMs;
                 char line[512];
                 snprintf(line, sizeof(line), "PlutoRX %s target=%d elapsed=%.6f bytes=%llu delivered=%llu MS/s=%.3f short=%llu waits=%llu overflow=%u sync=%u gaps=%u startup=%d clear_pending=%d "
-                    "buffers=%d refills=%u avg_ms=%.3f peak_ms=%.3f slow=%u poll_ms=%.3f",
+                    "buffers=%d refills=%u avg_ms=%.3f peak_ms=%.3f slow=%u poll_ms=%.3f pre_open=%d baseline=%d",
                     iqmodeselect.key(iqmodeId).c_str(), samplerate, std::chrono::duration<double>(now - startTime).count(),
                     (unsigned long long)bytes, (unsigned long long)total, rate.load(), (unsigned long long)shorts,
-                    (unsigned long long)queue.waits, overflows.load(), markers.load(), gaps.load(), startupOverflow.load(), (int)clearPending,
-                    kernelBuffers.load(), refills, sumMs / refills, maxMs, slow, pollMs);
+                    (unsigned long long)queue.waits, overflows.load(), markers.load(), gaps.load(), startupOverflow.load(), (int)clearPending.load(),
+                    kernelBuffers.load(), refills, sumMs / refills, maxMs, slow, pollMs, beforeOpen.load(), baseline.load());
                 refills = slow = 0;
-                sumMs = maxMs = pollMs = 0;
+                sumMs = maxMs = 0;
                 flog::info("{}", line);
             }
         }
         queue.close();
+        {
+            std::lock_guard<std::mutex> guard(statusMutex);
+            done = true;
+        }
+        statusWake.notify_one();
+        statusThread.join();
         consumer.join();
         {
             std::lock_guard<std::mutex> guard(bufferMutex);
@@ -778,7 +827,8 @@ private:
     bool deepBuffers = true;
     std::atomic<int> kernelBuffers{-1};
     std::atomic<double> peakRefillMs{0};
-    bool clearPending = false; // worker only
+    std::atomic<bool> clearPending{false};
+    std::atomic<int> beforeOpen{-1}, baseline{-1};
     std::atomic<int> startupOverflow{-1};
     std::atomic<int> overflow{-1}, overgain{-1};
 

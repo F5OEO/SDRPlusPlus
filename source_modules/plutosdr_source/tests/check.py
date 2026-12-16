@@ -45,7 +45,16 @@ def check(path, mode, rate, input_name, minimum):
     startup = int("PLUTO_FIXTURE_STARTUP" in os.environ)
     later = "PLUTO_FIXTURE_LATER" in os.environ
     stuck = "PLUTO_FIXTURE_STUCK" in os.environ
+    stale = int("PLUTO_FIXTURE_STALE" in os.environ)
+    baseline = -1 if stale and stuck else 0
+    startup = int(startup or (stale and stuck))
+    if "PLUTO_FIXTURE_SLOW_POLL" in os.environ:
+        parallel = [int(x) for x in re.findall(r"fixture concurrent_refills=(\d+)", text)]
+        if not parallel or max(parallel) < 2 or max(float(r["poll_ms"]) for r in rows) < 124:
+            raise SystemExit("No evidence of concurrent refills during slow polling")
     for row in rows:
+        if int(row["pre_open"]) != stale or int(row["baseline"]) != baseline:
+            raise SystemExit("Incorrect pre-open flag or clear verification")
         stream = int(later and not (startup and stuck))
         observed = int(row["overflow"])
         if int(row["startup"]) != startup or observed > stream:

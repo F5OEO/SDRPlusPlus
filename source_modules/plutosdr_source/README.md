@@ -22,7 +22,9 @@ not the number of missing samples.
 A reader copies completed IIO refills into three preallocated slots. A second thread converts IQ
 and hands up to 65536 samples at a time to SDR++. A full queue blocks the reader. A short read
 publishes only the valid data, and an invalid refill stops the worker. Stop and restart the receiver
-after an error. DMA and gain status are sampled at most twice a second.
+after an error. During streaming a separate thread checks DMA and gain status every
+500 ms after the preceding check completes. It stops before buffer teardown.
+Initial status checks run synchronously to bracket the buffer open.
 
 The PlutoRX log records cumulative raw bytes, samples handed to SDR++, short reads, waits for a
 free slot, observed DMA overflow flags, sync markers and discontinuities. The displayed MS/s is the
@@ -60,15 +62,25 @@ the network, the physical audio path or the sustained rate of iiod.
 
 ## Startup and streaming overflows
 
-The host allocates all three queue slots before opening the IIO buffer. Before the
-first refill, the source samples the DMA overflow bit and clears it if set.
-The GUI and PlutoRX logs report this first observation separately as
-`startup` (0, 1, or -1 for unknown). It can reflect earlier activity or loss
-during setup. The `overflow` counter includes every newly observed latch after
-that snapshot, including during the first reporting interval. A failed clear
-sets `clear_pending=1` and makes buffer status unknown until a successful retry.
-Repeated observations of an uncleared flag count only once.
+The host allocates all three queue slots before opening the IIO buffer.
+The source checks the sticky DMA overflow flag for each buffer creation
+attempt, including a retry with fewer buffers. The log shows three values
+for the successful attempt. Unknown values appear as -1 in logs and ? in the UI.
 
+* `pre_open` records the flag before the buffer opens.
+* `baseline` records the verified state after clearing only the overflow bit.
+  If the bit was already zero, no write is needed. A failed write gives -1.
+* `startup` records the flag immediately after creation, before the first
+  refill. With a zero baseline, a set bit appeared between those checks.
+  This alone cannot establish sample loss or pinpoint its cause.
+
+The source clears a set startup bit. The `overflow` counter tracks subsequent
+observations during streaming. A failed clear sets `clear_pending=1` and
+leaves status unknown until a successful retry. An uncleared latch counts
+only once. The periodic thread reports peak transaction time in `poll_ms`.
+
+Set PLUTO_FIXTURE_STALE=1 to start with a pre-existing flag or
+PLUTO_FIXTURE_SLOW_POLL=1 to check concurrent refills during 125 ms polls.
 Set PLUTO_FIXTURE_STARTUP=1 to simulate a flag at buffer creation,
 PLUTO_FIXTURE_LATER=1 for another flag after 1.3 seconds, or
 PLUTO_FIXTURE_STUCK=1 to simulate unsuccessful clears. The offline checker
