@@ -65,7 +65,7 @@ the network, the physical audio path or the sustained rate of iiod.
 The host allocates all three queue slots before opening the IIO buffer.
 The source checks the sticky DMA overflow flag for each buffer creation
 attempt, including a retry with fewer buffers. The log shows three values
-for the successful attempt. Unknown values appear as -1 in logs and ? in the UI.
+for the successful attempt. Unknown values appear as -1 in logs.
 
 * `pre_open` records the flag before the buffer opens.
 * `baseline` records the verified state after clearing only the overflow bit.
@@ -89,17 +89,22 @@ variables to both offline.sh and check.py.
 
 ## Buffer depth and timing
 
-With reception stopped, select **Request 16 IIO buffers** (default) or clear it
-to request 8. The preference is saved per device. If the 16-buffer request or
-open fails, the source retries with 8. The displayed value reflects the accepted
-request. A backend that rejects both requests uses its default (logged as 0).
+The source requests 16 IIO buffers by default. An existing per-device
+`kernelBuffers` setting of 8 is honored. If requesting or opening 16 fails,
+the source retries with 8. The log shows the accepted request or 0 if
+the backend uses its default.
+
+The source panel shows delivered MS/s and, for CS12, Sync and Gaps.
+It shows active stream overflow and gain overdrive warnings. Startup
+flags, cumulative overflows, buffer depth and timing remain in the logs.
+
 Actual hardware depth and loss depend on the backend. A larger queue may add
 latency and requires more device memory.
 
 Each PlutoRX interval includes the buffer count, number of refills, average
 and peak milliseconds inside iio_buffer_refill, a slow count for calls taking
 over twice the nominal payload duration, and peak status polling time in ms.
-The UI shows the last interval's peak. A delayed refill can include network
+A delayed refill can include network
 and device delays as well as local scheduling. The timing cannot isolate them.
 
 On x86-64 with GCC or Clang, framed CS12 selects AVX2 at runtime when supported.

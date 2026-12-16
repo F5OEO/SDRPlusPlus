@@ -379,7 +379,6 @@ private:
 
         // Start worker thread
         _this->kernelBuffers = -1;
-        _this->peakRefillMs = 0;
         _this->failed = false;
         _this->locked = false;
         _this->rate = 0;
@@ -532,12 +531,6 @@ private:
                 config.release(true);
             }
         }
-        if (SmGui::Checkbox(CONCAT("Request 16 IIO buffers##_pluto_deep_", _this->name), &_this->deepBuffers)
-                && !_this->devDesc.empty()) {
-            config.acquire();
-            config.conf["devices"][_this->devDesc]["kernelBuffers"] = _this->deepBuffers ? 16 : 8;
-            config.release(true);
-        }
         if (_this->running) { SmGui::EndDisabled(); }
         if (!_this->running) return;
         if (_this->failed) {
@@ -545,28 +538,16 @@ private:
             return;
         }
         char text[128];
-        snprintf(text, sizeof(text), "Delivered %.2f MS/s | Stream overflows %u", _this->rate.load(), _this->overflows.load());
+        snprintf(text, sizeof(text), "Delivered %.2f MS/s", _this->rate.load());
         SmGui::Text(text);
         if (_this->iqmodeId == 2) {
-            snprintf(text, sizeof(text), "CS12 %s | Sync %u | Gaps %u", _this->locked ? "locked" : "waiting for sync",
-                _this->markers.load(), _this->gaps.load());
+            snprintf(text, sizeof(text), "Sync %u  |  Gaps %u", _this->markers.load(), _this->gaps.load());
             SmGui::Text(text);
+            if (!_this->locked) SmGui::Text("Waiting for sync");
         }
-        const int buffers = _this->kernelBuffers;
-        if (buffers >= 0) {
-            snprintf(text, sizeof(text), "IIO buffers %s | Peak refill %.1f ms",
-                buffers == 16 ? "16" : buffers == 8 ? "8" : "default", _this->peakRefillMs.load());
-            SmGui::Text(text);
-        }
-        auto flag = [](int v) { return v < 0 ? "?" : v ? "1" : "0"; };
-        snprintf(text, sizeof(text), "Overflow before open %s | After clear %s | After open %s",
-            flag(_this->beforeOpen), flag(_this->baseline), flag(_this->startupOverflow));
-        SmGui::Text(text);
-        int status = _this->overflow, gain = _this->overgain;
-        if (status < 0) SmGui::Text("Buffer: unknown");
-        else SmGui::TextColored(status ? ImVec4(1,0,0,1) : ImVec4(0,1,0,1), status ? "Buffer: overflow" : "Buffer: nominal");
-        if (gain < 0) SmGui::Text("Gain: unknown");
-        else SmGui::TextColored(gain ? ImVec4(1,0,0,1) : ImVec4(0,1,0,1), gain ? "Gain: overdrive" : "Gain: OK");
+        const ImVec4 warning(1.0f, 0.65f, 0.2f, 1.0f);
+        if (_this->overflow == 1) SmGui::TextColored(warning, "Stream overflow");
+        if (_this->overgain == 1) SmGui::TextColored(warning, "Gain overdrive");
     }
 
     void setBandwidth(int bw) {
@@ -762,7 +743,6 @@ private:
                     pollMs = peakPollMs;
                     peakPollMs = 0;
                 }
-                peakRefillMs = maxMs;
                 char line[512];
                 snprintf(line, sizeof(line), "PlutoRX %s target=%d elapsed=%.6f bytes=%llu delivered=%llu MS/s=%.3f short=%llu waits=%llu overflow=%u sync=%u gaps=%u startup=%d clear_pending=%d "
                     "buffers=%d refills=%u avg_ms=%.3f peak_ms=%.3f slow=%u poll_ms=%.3f pre_open=%d baseline=%d",
@@ -826,7 +806,6 @@ private:
     int iqmodeId = 0;
     bool deepBuffers = true;
     std::atomic<int> kernelBuffers{-1};
-    std::atomic<double> peakRefillMs{0};
     std::atomic<bool> clearPending{false};
     std::atomic<int> beforeOpen{-1}, baseline{-1};
     std::atomic<int> startupOverflow{-1};
