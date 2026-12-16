@@ -378,7 +378,7 @@ private:
         _this->rate = 0;
         _this->delivered = 0;
         _this->markers = _this->gaps = _this->overflows = 0;
-        _this->overflow = _this->overgain = -1;
+        _this->startupOverflow = _this->overflow = _this->overgain = -1;
         _this->running = true;
         _this->workerThread = std::thread(&PlutoSDRSourceModule::worker, _this);
         flog::info("PlutoSDRSourceModule '{0}': Start!", _this->name);
@@ -532,13 +532,15 @@ private:
             return;
         }
         char text[128];
-        snprintf(text, sizeof(text), "Delivered %.2f MS/s | Overflows %u", _this->rate.load(), _this->overflows.load());
+        snprintf(text, sizeof(text), "Delivered %.2f MS/s | Stream overflows %u", _this->rate.load(), _this->overflows.load());
         SmGui::Text(text);
         if (_this->iqmodeId == 2) {
             snprintf(text, sizeof(text), "CS12 %s | Sync %u | Gaps %u", _this->locked ? "locked" : "waiting for sync",
                 _this->markers.load(), _this->gaps.load());
             SmGui::Text(text);
         }
+        int startup = _this->startupOverflow;
+        SmGui::Text(startup < 0 ? "Startup overflow: unknown" : startup ? "Startup overflow: 1" : "Startup overflow: 0");
         int status = _this->overflow, gain = _this->overgain;
         if (status < 0) SmGui::Text("Buffer: unknown");
         else SmGui::TextColored(status ? ImVec4(1,0,0,1) : ImVec4(0,1,0,1), status ? "Buffer: overflow" : "Buffer: nominal");
@@ -591,18 +593,27 @@ private:
         queue.close(); // wake a producer blocked on a full queue during Stop
     }
 
-    // Status reads use synchronous IIOD transactions. Poll at most twice a
-    // second regardless of block size, and retain every observed overflow.
-    void pollStatus() {
+    // Snapshot the sticky DMA flag before the first refill. A set bit here
+    // may predate capture. Never count the same latch twice if clearing fails.
+    void sampleOverflow(bool startup) {
         uint32_t value = 0;
-        if (iio_device_reg_read(dev, 0x80000088, &value) == 0) {
-            overflow = (value & 4) != 0;
-            if (overflow) {
-                ++overflows;
-                iio_device_reg_write(dev, 0x80000088, 4);
-            }
+        if (iio_device_reg_read(dev, 0x80000088, &value) != 0) {
+            overflow = -1;
+            return;
         }
-        else overflow = -1;
+        bool set = (value & 4) != 0;
+        if (startup) startupOverflow = set;
+        else {
+            overflow = set;
+            if (set && !clearPending) ++overflows;
+        }
+        clearPending = set && iio_device_reg_write(dev, 0x80000088, 4) != 0;
+        if (clearPending) overflow = -1;
+    }
+
+    void pollStatus() {
+        sampleOverflow(false);
+        uint32_t value = 0;
         if (iio_device_reg_read(phy, secondChannel ? 0x5F : 0x5E, &value) == 0) overgain = value & 1;
         else overgain = -1;
     }
@@ -624,6 +635,7 @@ private:
         size_t step = iqmodeId == 0 ? 4 : 2;
         size_t words = std::min<size_t>(1048576, samplerate / 20);
         size_t capacity = words * step;
+        pluto::RxQueue queue(capacity);
         iio_device_set_kernel_buffers_count(dev, 8);
         auto* buffer = iio_device_create_buffer(dev, words, false);
         if (!buffer || iio_buffer_step(buffer) != (ptrdiff_t)step) {
@@ -635,7 +647,9 @@ private:
             return;
         }
 
-        pluto::RxQueue queue(capacity);
+        clearPending = false;
+        sampleOverflow(true);
+        flog::info("PlutoSDR startup overflow={} clear_pending={}", startupOverflow.load(), (int)clearPending);
         {
             std::lock_guard<std::mutex> guard(bufferMutex);
             activeBuffer = buffer;
@@ -669,10 +683,10 @@ private:
                 previous = total;
                 report = now;
                 char line[384];
-                snprintf(line, sizeof(line), "PlutoRX %s target=%d elapsed=%.6f bytes=%llu delivered=%llu MS/s=%.3f short=%llu waits=%llu overflow=%u sync=%u gaps=%u",
+                snprintf(line, sizeof(line), "PlutoRX %s target=%d elapsed=%.6f bytes=%llu delivered=%llu MS/s=%.3f short=%llu waits=%llu overflow=%u sync=%u gaps=%u startup=%d clear_pending=%d",
                     iqmodeselect.key(iqmodeId).c_str(), samplerate, std::chrono::duration<double>(now - startTime).count(),
                     (unsigned long long)bytes, (unsigned long long)total, rate.load(), (unsigned long long)shorts,
-                    (unsigned long long)queue.waits, overflows.load(), markers.load(), gaps.load());
+                    (unsigned long long)queue.waits, overflows.load(), markers.load(), gaps.load(), startupOverflow.load(), (int)clearPending);
                 flog::info("{}", line);
             }
         }
@@ -719,6 +733,8 @@ private:
     int gmId = 0;
     int rfId = 0;
     int iqmodeId = 0;
+    bool clearPending = false; // worker only
+    std::atomic<int> startupOverflow{-1};
     std::atomic<int> overflow{-1}, overgain{-1};
 
     OptionList<std::string, std::string> devices;

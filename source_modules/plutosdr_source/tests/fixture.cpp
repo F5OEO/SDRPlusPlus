@@ -42,8 +42,26 @@ iio_channel* iio_device_find_channel(const iio_device*, const char* name, bool) 
 }
 int iio_device_debug_attr_read_longlong(const iio_device*, const char*, long long* value) { *value = 1; return 0; }
 int iio_device_debug_attr_write_longlong(const iio_device*, const char*, long long) { return 0; }
-int iio_device_reg_read(iio_device*, uint32_t, uint32_t* value) { *value = 0; return 0; }
-int iio_device_reg_write(iio_device*, uint32_t, uint32_t) { return 0; }
+static bool latched, injectLater;
+int iio_device_reg_read(iio_device*, uint32_t addr, uint32_t* value) {
+    *value = 0;
+    if (addr == 0x80000088) {
+        if (injectLater && Clock::now() - epoch >= std::chrono::milliseconds(1300)) {
+            latched = true;
+            injectLater = false;
+        }
+        *value = latched ? 4 : 0;
+    }
+    return 0;
+}
+int iio_device_reg_write(iio_device*, uint32_t addr, uint32_t value) {
+    if (addr == 0x80000088) {
+        assert(value == 4);
+        if (std::getenv("PLUTO_FIXTURE_STUCK")) return -5;
+        latched = false;
+    }
+    return 0;
+}
 int iio_device_set_kernel_buffers_count(const iio_device*, unsigned) { return 0; }
 ssize_t iio_channel_attr_write(const iio_channel*, const char*, const char*) { return 0; }
 int iio_channel_attr_write_bool(const iio_channel*, const char*, bool) { return 0; }
@@ -56,6 +74,8 @@ void iio_channel_enable(iio_channel* c) { c->enabled = true; }
 void iio_channel_disable(iio_channel* c) { c->enabled = false; }
 
 iio_buffer* iio_device_create_buffer(const iio_device*, size_t words, bool) {
+    latched = std::getenv("PLUTO_FIXTURE_STARTUP") != nullptr;
+    injectLater = std::getenv("PLUTO_FIXTURE_LATER") != nullptr;
     mask = 0;
     for (int i = 0; i < 4; ++i) if (channels[i].enabled) mask |= 1 << i;
     fprintf(stderr, "fixture mask=%d rate=%d\n", mask, rate);

@@ -57,3 +57,20 @@ Live testing additionally needs an independent continuity check with a known tes
 sample counter, measured transport throughput and an audio sink check. Record the board image,
 firmware, link, rate, format, DSP settings and duration. An offline pass does not test the board,
 the network, the physical audio path or the sustained rate of iiod.
+
+## Startup and streaming overflows
+
+The host allocates all three queue slots before opening the IIO buffer. Before the
+first refill, the source samples the DMA overflow bit and clears it if set.
+The GUI and PlutoRX logs report this first observation separately as
+`startup` (0, 1, or -1 for unknown). It can reflect earlier activity or loss
+during setup. The `overflow` counter includes every newly observed latch after
+that snapshot, including during the first reporting interval. A failed clear
+sets `clear_pending=1` and makes buffer status unknown until a successful retry.
+Repeated observations of an uncleared flag count only once.
+
+Set PLUTO_FIXTURE_STARTUP=1 to simulate a flag at buffer creation,
+PLUTO_FIXTURE_LATER=1 for another flag after 1.3 seconds, or
+PLUTO_FIXTURE_STUCK=1 to simulate unsuccessful clears. The offline checker
+expects a clean run by default. For injected flags pass the same environment
+variables to both offline.sh and check.py.

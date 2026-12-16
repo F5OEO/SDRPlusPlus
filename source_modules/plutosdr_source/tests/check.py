@@ -1,4 +1,5 @@
 """Check the staged SDR++ test run, including stream handoff and CS12 framing."""
+import os
 import re
 import sys
 from pathlib import Path
@@ -13,7 +14,7 @@ def check(path, mode, rate, input_name, minimum):
         raise SystemExit("Missing expected fixture or clean exit")
     if "ERROR" in text or "invalid refill" in text or "Running post-init for Radio" not in text:
         raise SystemExit("Check receiver errors and Radio configuration")
-    rows = [dict(re.findall(r"([a-z]+)=([0-9.]+)", line))
+    rows = [dict(re.findall(r"([a-z_]+)=(-?[0-9.]+)", line))
             for line in text.splitlines() if f"PlutoRX {mode} target={rate} " in line]
     if len(rows) < 4:
         raise SystemExit("Too few reports")
@@ -27,8 +28,22 @@ def check(path, mode, rate, input_name, minimum):
     print(f"{mode} {input_name} {duration:.3f}s {measured/1e6:.4f} MS/s, "
           f"full queue waits {waits} after warmup ({last['waits']} total), "
           f"sync {last['sync']}, gaps {last['gaps']}")
-    if any(int(last[field]) for field in ("short", "overflow", "gaps")):
-        raise SystemExit("Unexpected short transfer, overflow or discontinuity")
+    startup = int("PLUTO_FIXTURE_STARTUP" in os.environ)
+    later = "PLUTO_FIXTURE_LATER" in os.environ
+    stuck = "PLUTO_FIXTURE_STUCK" in os.environ
+    for row in rows:
+        stream = int(later and not (startup and stuck))
+        observed = int(row["overflow"])
+        if int(row["startup"]) != startup or observed > stream:
+            raise SystemExit("Incorrect startup or stream count")
+        if float(row["elapsed"]) < 1.3 and observed:
+            raise SystemExit("Startup flag counted as a streaming overflow")
+        if float(row["elapsed"]) >= 2.5 and observed != stream:
+            raise SystemExit("Streaming flag missed or counted repeatedly")
+        if int(row["clear_pending"]) != int(stuck and (startup or observed)):
+            raise SystemExit("Unexpected pending DMA clear")
+    if any(int(last[field]) for field in ("short", "gaps")):
+        raise SystemExit("Unexpected short transfer or discontinuity")
     if mode == "cs12" and abs(int(last["sync"]) - int(last["delivered"]) / 262144) > 2:
         raise SystemExit("Unexpected CS12 sync count")
     if abs(measured / rate - 1) > 0.005:
