@@ -10,6 +10,13 @@
 #include <utils/optionlist.h>
 #include <algorithm>
 #include <regex>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+#include "packed_iq.h"
+#include "rx_queue.h"
 
 #define CONCAT(a, b) ((std::string(a) + b).c_str())
 
@@ -17,18 +24,17 @@ SDRPP_MOD_INFO{
     /* Name:            */ "plutosdr_source",
     /* Description:     */ "PlutoSDR Tezuka source module for SDR++",
     /* Author:          */ "Ryzerth/F5OEO",
-    /* Version:         */ 0, 2, 2,
+    /* Version:         */ 0, 3, 0,
     /* Max instances    */ 1
 };
 
 ConfigManager config;
 
 const std::vector<const char*> deviceWhiteList = {
-    "PlutoSDR",
+    "PLUTO",
     "ANTSDR",
-    "LibreSDR",
-    "Pluto+",
-    "ad9361",
+    "LIBRESDR",
+    "AD9361",
     "FISH"
 };
 
@@ -39,6 +45,7 @@ public:
 
         // Define valid samplerates
         for (int sr = 2500000; sr <= 61440000; sr += 500000) {
+            if (sr == 39500000) samplerates.define(39300000, "39.3MHz", 39300000.0);
             samplerates.define(sr, getBandwdithScaled(sr), sr);
         }
         samplerates.define(61440000, getBandwdithScaled(61440000.0), 61440000.0);
@@ -61,7 +68,7 @@ public:
 
         iqmodeselect.define("cs16", "CS16", "cs16");
         iqmodeselect.define("cs8", "CS8", "cs8");
-
+        iqmodeselect.define("cs12", "CS12 (framed)", "cs12");
 
         // Enumerate devices
         refresh();
@@ -132,12 +139,13 @@ private:
         // Create parsing regexes
         std::regex backendRgx(".+(?=:)", std::regex::ECMAScript);
         std::regex modelRgx("\\(.+(?=\\),)", std::regex::ECMAScript);
-        std::regex serialRgx("serial=[0-9A-Za-z]+", std::regex::ECMAScript);
+        std::regex serialRgx("serial=[^ ]+", std::regex::ECMAScript);
 
         // Enumerate devices
         iio_context_info** ctxInfoList;
         ssize_t count = iio_scan_context_get_info_list(sctx, &ctxInfoList);
         if (count < 0) {
+            iio_scan_context_destroy(sctx);
             flog::error("Failed to enumerate contexts");
             return;
         }
@@ -146,10 +154,15 @@ private:
             std::string desc = iio_context_info_get_description(info);
             std::string duri = iio_context_info_get_uri(info);
 
+            // Compute an upper case version of the desc for device detection
+            std::string upperDesc;
+            upperDesc.reserve(desc.size());
+            for (char c : desc) { upperDesc += std::toupper(static_cast<unsigned char>(c)); }
+
             // If the device is not a plutosdr, don't include it
             bool isPluto = false;
             for (const auto type : deviceWhiteList) {
-                if (desc.find(type) != std::string::npos) {
+                if (upperDesc.find(type) != std::string::npos) {
                     isPluto = true;
                     break;
                 }
@@ -207,14 +220,17 @@ private:
     void select(const std::string& desc) {
         // If no device is available, give up
         if (devices.empty()) {
+            devId = 0;
+            uri.clear();
             devDesc.clear();
             return;
         }
 
         // If the device is not available, select the first one
         if (!devices.keyExists(desc)) {
-            select(devices.key(0));
+            return select(devices.key(0));
         }
+        devId = devices.keyId(desc);
 
         // Update URI
         devDesc = desc;
@@ -229,6 +245,7 @@ private:
         gain = -1.0f;
         rfId = 0;
         iqmodeId = 0;
+        deepBuffers = true;
 
         // Load device config
         config.acquire();
@@ -253,17 +270,14 @@ private:
             gain = std::clamp<int>(gain, -1.0f, 73.0f);
         }
 
-        if (config.conf["devices"][devDesc].contains("rfselect")) {
-            // Select given gain mode or default if invalid
-            std::string rf = config.conf["devices"][devDesc]["rfselect"];
-            if (rfinputselect.keyExists(rf)) {
-                rfId = rfinputselect.keyId(rf);
-            }
-            else {
-                rfId = 0;
-            }
+        auto& saved = config.conf["devices"][devDesc];
+        if (saved.is_object()) {
+            auto rf = saved.value("rfinput", saved.value("rfselect", std::string("rx1")));
+            deepBuffers = saved.value("kernelBuffers", 16) != 8;
+            auto iq = saved.value("iqmode", std::string("cs16"));
+            if (rfinputselect.keyExists(rf)) rfId = rfinputselect.keyId(rf);
+            if (iqmodeselect.keyExists(iq)) iqmodeId = iqmodeselect.keyId(iq);
         }
-
         config.release();
 
         // Update samplerate ID
@@ -324,33 +338,27 @@ private:
             return;
         }
 
-        // Get RX channels
-        long long Mode;
-        iio_device_debug_attr_read_longlong(_this->phy, "adi,2rx-2tx-mode-enable", &Mode);
-                
-        if (Mode == 1)
-                {  if(_this->rfId == 0) {
-                         flog::info("RXCHAN0 '{0}': iqmode: {1}!", _this->name, _this->rfId);
-                        _this->rxChan = iio_device_find_channel(_this->phy, "voltage0", false);
-                    }
-                    else {
-                        
-                         flog::info("RXCHAN0 '{0}': iqmode: {1}!", _this->name, _this->rfId);
-                        _this->rxChan = iio_device_find_channel(_this->phy, "voltage1", false);
-                    }
-         }
-         else
-         {
-                    uint32_t val = 0;
-                    iio_device_reg_read(_this->phy, 0x00000003, &val);
-                    val = (val & 0x3F) | ((_this->rfId + 1) << 6);
-                    iio_device_reg_write(_this->phy, 0x00000003, val);
-
-                    iio_device_debug_attr_write_longlong(_this->phy, "adi,1rx-1tx-mode-use-rx-num", _this->rfId + 1);
-            
-            _this->rxChan = iio_device_find_channel(_this->phy, "voltage0", false);
-         }
+        // In single-channel mode the selected RF port still feeds DMA lanes 0/1.
+        long long mode = 0;
+        iio_device_debug_attr_read_longlong(_this->phy, "adi,2rx-2tx-mode-enable", &mode);
+        _this->secondChannel = mode == 1 && _this->rfId == 1;
+        if (mode == 0) {
+            uint32_t val = 0;
+            if (iio_device_reg_read(_this->phy, 0x03, &val) == 0) {
+                val = (val & 0x3F) | ((_this->rfId + 1) << 6);
+                iio_device_reg_write(_this->phy, 0x03, val);
+                iio_device_debug_attr_write_longlong(_this->phy, "adi,1rx-1tx-mode-use-rx-num", _this->rfId + 1);
+            }
+        }
+        _this->rxChan = iio_device_find_channel(_this->phy, _this->secondChannel ? "voltage1" : "voltage0", false);
         _this->rxLO = iio_device_find_channel(_this->phy, "altvoltage0", true);
+
+        if (!_this->rxChan || !_this->rxLO) {
+            flog::error("PlutoSDR: missing RF input or LO");
+            iio_context_destroy(_this->ctx);
+            _this->ctx = nullptr;
+            return;
+        }
 
         // Enable RX LO and disable TX
         iio_channel_attr_write_bool(iio_device_find_channel(_this->phy, "altvoltage1", true), "powerdown", true);
@@ -358,19 +366,27 @@ private:
 
         // Configure RX channel
         iio_channel_attr_write(_this->rxChan, "rf_port_select", "A_BALANCED");
-        iio_channel_attr_write_longlong(_this->rxLO, "frequency", round(_this->freq)); // Freq
-        // iio_channel_attr_write_bool(_this->rxChan, "filter_fir_en", true);
-        iio_channel_attr_write_longlong(_this->rxChan, "sampling_frequency", round(_this->samplerate));          // Sample rate
-        iio_channel_attr_write_double(_this->rxChan, "hardwaregain", _this->gain);                               // Gain
-        iio_channel_attr_write(_this->rxChan, "gain_control_mode", _this->gainModes.value(_this->gmId).c_str()); // Gain mode
+        iio_channel_attr_write_longlong(_this->rxLO, "frequency", round(_this->freq));                              // Freq
+        if (iio_channel_attr_write_longlong(_this->rxChan, "sampling_frequency", _this->samplerate) < 0) {
+            flog::error("PlutoSDR: rejected sample rate {}", _this->samplerate);
+            iio_context_destroy(_this->ctx);
+            _this->ctx = nullptr;
+            return;
+        }
+        iio_channel_attr_write(_this->rxChan, "gain_control_mode", _this->gainModes.value(_this->gmId).c_str());    // Gain mode
+        iio_channel_attr_write_double(_this->rxChan, "hardwaregain", _this->gain);                                  // Gain
         _this->setBandwidth(_this->bandwidth);
 
-        // Configure the ADC filters
-        // ad9361_set_bb_rate(_this->phy, round(_this->samplerate));
-
         // Start worker thread
+        _this->kernelBuffers = -1;
+        _this->failed = false;
+        _this->locked = false;
+        _this->rate = 0;
+        _this->delivered = 0;
+        _this->markers = _this->gaps = _this->overflows = 0;
+        _this->beforeOpen = _this->baseline = _this->startupOverflow = _this->overflow = _this->overgain = -1;
         _this->running = true;
-        _this->workerThread = std::thread(worker, _this);
+        _this->workerThread = std::thread(&PlutoSDRSourceModule::worker, _this);
         flog::info("PlutoSDRSourceModule '{0}': Start!", _this->name);
     }
 
@@ -381,6 +397,10 @@ private:
         // Stop worker thread
         _this->running = false;
         _this->stream.stopWriter();
+        {
+            std::lock_guard<std::mutex> guard(_this->bufferMutex);
+            if (_this->activeBuffer) iio_buffer_cancel(_this->activeBuffer);
+        }
         _this->workerThread.join();
         _this->stream.clearWriteStop();
 
@@ -490,28 +510,6 @@ private:
         SmGui::ForceSync();
         if (SmGui::Combo(CONCAT("##_pluto_rfinput_select_", _this->name), &_this->rfId, _this->rfinputselect.txt)) {
             
-            if (_this->running)
-             {
-                uint32_t val = 0;
-
-                long long Mode;
-                iio_device_debug_attr_read_longlong(_this->phy, "adi,2rx-2tx-mode-enable", &Mode);
-                
-                if (Mode == 0) // Only if r11t
-                {
-                    iio_device_reg_read(_this->phy, 0x00000003, &val);
-                    val = (val & 0x3F) | ((_this->rfId + 1) << 6);
-                    iio_device_reg_write(_this->phy, 0x00000003, val);
-
-                    iio_device_debug_attr_write_longlong(_this->phy, "adi,1rx-1tx-mode-use-rx-num", _this->rfId + 1);
-                }
-                else {
-                    
-                }
-                // WorkAround because ad9361 driver doesnt reflect well rx change with gain
-                // iio_channel_attr_write(iio_device_find_channel(_this->phy, "voltage0", false), "gain_control_mode", "fast_attack");
-            }
-            
             if (!_this->devDesc.empty()) {
                 config.acquire();
                 config.conf["devices"][_this->devDesc]["rfinput"] = _this->rfinputselect.key(_this->rfId);
@@ -526,9 +524,6 @@ private:
         SmGui::FillWidth();
         SmGui::ForceSync();
         if (SmGui::Combo(CONCAT("##_pluto_iqmode_select_", _this->name), &_this->iqmodeId, _this->iqmodeselect.txt)) {
-            if (_this->running) {
-                // iio_channel_attr_write(_this->rxChan, "gain_control_mode", _this->rfinputselect.value(_this->gmId).c_str());
-            }
             if (!_this->devDesc.empty()) {
                 config.acquire();
                 config.conf["devices"][_this->devDesc]["iqmode"] = _this->iqmodeselect.key(_this->iqmodeId);
@@ -537,19 +532,22 @@ private:
             }
         }
         if (_this->running) { SmGui::EndDisabled(); }
-        if (_this->running)
-        {
-            if(_this->underflow==1)
-                SmGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Buffer : underflow");
-            else
-                SmGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "Buffer : nominal");  
-            if(_this->overgain==0)    
-                SmGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "Gain : OK");
-            else
-                SmGui::TextColored(ImVec4(1.0f, 0.0f, 0.0f, 1.0f), "Gain : overdrive");
-        }    
-        else
-            SmGui::TextColored(ImVec4(0.0f, 1.0f, 0.0f, 1.0f), "Buffer : nominal");
+        if (!_this->running) return;
+        if (_this->failed) {
+            SmGui::Text("RX failed - stop and check the log");
+            return;
+        }
+        char text[128];
+        snprintf(text, sizeof(text), "Delivered %.2f MS/s", _this->rate.load());
+        SmGui::Text(text);
+        if (_this->iqmodeId == 2) {
+            snprintf(text, sizeof(text), "Sync %u  |  Gaps %u", _this->markers.load(), _this->gaps.load());
+            SmGui::Text(text);
+            if (!_this->locked) SmGui::Text("Waiting for sync");
+        }
+        const ImVec4 warning(1.0f, 0.65f, 0.2f, 1.0f);
+        if (_this->overflow == 1) SmGui::TextColored(warning, "Stream overflow");
+        if (_this->overgain == 1) SmGui::TextColored(warning, "Gain overdrive");
     }
 
     void setBandwidth(int bw) {
@@ -561,105 +559,217 @@ private:
         }
     }
 
-    static void worker(void* ctx) {
-        PlutoSDRSourceModule* _this = (PlutoSDRSourceModule*)ctx;
-#define MAX_BUFFER_PLUTO 64000000 / 2
-        size_t buffersize = ((size_t)(_this->samplerate / 20.0f));
-        size_t blockSize;
-        size_t nbkernel;
-
-        blockSize = std::min<size_t>(STREAM_BUFFER_SIZE, buffersize);
-        nbkernel = std::min<int>(8, MAX_BUFFER_PLUTO / blockSize);
-
-        // Acquire channels
-        iio_channel* rx0_i = iio_device_find_channel(_this->dev, "voltage0", 0);
-        iio_channel* rx0_q = iio_device_find_channel(_this->dev, "voltage1", 0);
-
-        long long Mode;
-        iio_device_debug_attr_read_longlong(_this->phy, "adi,2rx-2tx-mode-enable", &Mode);
-         flog::info("Failed to acquire RX channels");
-        if ((_this->rfId == 1) && (Mode == 1)) {
-            rx0_i = iio_device_find_channel(_this->dev, "voltage2", 0);
-            rx0_q = iio_device_find_channel(_this->dev, "voltage3", 0);
+    // Keep conversion and downstream DSP waits off the network refill thread.
+    void consume(pluto::RxQueue& queue) {
+        pluto::Cs12 decoder;
+        const size_t width = iqmodeId == 0 ? 4 : iqmodeId == 1 ? 2 : 3;
+        static_assert(STREAM_BUFFER_SIZE >= 65544);
+        while (running) {
+            const auto* block = queue.read();
+            if (!block) break;
+            for (size_t pos = 0; pos < block->bytes && running;) {
+                size_t bytes = (std::min)(block->bytes - pos, width * 65536);
+                const auto* src = block->data.data() + pos;
+                size_t count = bytes / width;
+                if (iqmodeId == 0) {
+                    volk_16i_s32f_convert_32f((float*)stream.writeBuf, (const int16_t*)src, 2048.0f, count * 2);
+                }
+                else if (iqmodeId == 1) {
+                    volk_8i_s32f_convert_32f((float*)stream.writeBuf, (const int8_t*)src, 128.0f, count * 2);
+                }
+                else {
+                    count = decoder.decode(src, bytes, stream.writeBuf);
+                    locked = decoder.locked;
+                    markers = decoder.markers;
+                    gaps = decoder.discontinuities;
+                }
+                pos += bytes;
+                if (count && !stream.swap((int)count)) {
+                    queue.close();
+                    return;
+                }
+                delivered += count;
+            }
+            queue.release();
         }
+        queue.close(); // wake a producer blocked on a full queue during Stop
+    }
 
-        if (!rx0_i || !rx0_q) {
-            flog::error("Failed to acquire RX channels");
+    static constexpr uint32_t dmaStatus = 0x80000088;
+    static constexpr uint32_t overflowBit = 4;
+
+    int readOverflow() {
+        uint32_t value = 0;
+        if (iio_device_reg_read(dev, dmaStatus, &value) != 0) return -1;
+        return (value & overflowBit) != 0;
+    }
+
+    iio_buffer* openRxBuffer(size_t words) {
+        // Establish a fresh baseline for every attempt, including the 8-slot retry.
+        int before = readOverflow();
+        int cleared = before;
+        if (before != 0) {
+            cleared = iio_device_reg_write(dev, dmaStatus, overflowBit) == 0 ? readOverflow() : -1;
+        }
+        beforeOpen = before;
+        baseline = cleared;
+        clearPending = cleared != 0;
+        auto* buffer = iio_device_create_buffer(dev, words, false);
+        if (buffer) sampleOverflow(true);
+        return buffer;
+    }
+
+    void sampleOverflow(bool startup) {
+        int set = readOverflow();
+        if (set < 0) {
+            overflow = -1;
             return;
         }
-
-
-        if (_this->iqmodeId == 0) {
-            iio_channel_enable(rx0_i);
-            iio_channel_enable(rx0_q);
-        }
+        if (startup) startupOverflow = set;
         else {
-            iio_channel_enable(rx0_i);
-            iio_channel_disable(rx0_q);
+            overflow = set;
+            if (set && !clearPending) ++overflows;
         }
+        clearPending = set && iio_device_reg_write(dev, dmaStatus, overflowBit) != 0;
+        if (clearPending) overflow = -1;
+    }
 
-        // Allocate buffer
-        iio_device_set_kernel_buffers_count(_this->dev, nbkernel);
+    void pollStatus() {
+        sampleOverflow(false);
+        uint32_t value = 0;
+        if (iio_device_reg_read(phy, secondChannel ? 0x5F : 0x5E, &value) == 0) overgain = value & 1;
+        else overgain = -1;
+    }
 
-        flog::info("PlutoSDRSourceModule '{0}': Allocate {1} kernel buffers", _this->name, nbkernel);
-        flog::info("PlutoSDRSourceModule '{0}': Allocate buffer size {1}", _this->name, blockSize);
-        iio_buffer* rxbuf = iio_device_create_buffer(_this->dev, blockSize, false);
-        // SetBUfferSize seems not working
-        //_this->stream.setBufferSize(blockSize);
-        if (!rxbuf) {
-            flog::error("Could not create RX buffer");
+    void worker() {
+        using Clock = std::chrono::steady_clock;
+        auto* i = iio_device_find_channel(dev, secondChannel ? "voltage2" : "voltage0", false);
+        auto* q = iio_device_find_channel(dev, secondChannel ? "voltage3" : "voltage1", false);
+        if (!i || !q) {
+            failed = true;
+            flog::error("PlutoSDR: missing RX scan channels");
+            return;
+        }
+        // Tezuka mux: I+Q = CS16, I only = CS8, Q only = framed CS12.
+        if (iqmodeId != 2) iio_channel_enable(i);
+        else iio_channel_disable(i);
+        if (iqmodeId != 1) iio_channel_enable(q);
+        else iio_channel_disable(q);
+        size_t step = iqmodeId == 0 ? 4 : 2;
+        size_t words = std::min<size_t>(1048576, samplerate / 20);
+        size_t capacity = words * step;
+        pluto::RxQueue queue(capacity);
+        // Some backends accept the count but fail allocation on open.
+        iio_buffer* buffer = nullptr;
+        if (deepBuffers && iio_device_set_kernel_buffers_count(dev, 16) == 0) {
+            buffer = openRxBuffer(words);
+            if (buffer) kernelBuffers = 16;
+        }
+        if (!buffer) {
+            if (deepBuffers) flog::warn("PlutoSDR: 16 IIO buffers unavailable, retrying with 8");
+            kernelBuffers = iio_device_set_kernel_buffers_count(dev, 8) == 0 ? 8 : 0;
+            buffer = openRxBuffer(words);
+        }
+        if (!buffer || iio_buffer_step(buffer) != (ptrdiff_t)step) {
+            failed = true;
+            flog::error("PlutoSDR: cannot create buffer with requested scan mask");
+            if (buffer) iio_buffer_destroy(buffer);
+            iio_channel_disable(i);
+            iio_channel_disable(q);
             return;
         }
 
-        uint32_t val = 0;
-        iio_device_reg_read(_this->dev, 0x80000088, &val);
-        iio_device_reg_write(_this->dev, 0x80000088, val); // Reset underflow state
-        iio_device_reg_read(_this->dev, 0xC1200000, &val);
-        flog::info("Plutosdr '{0}': Decim {1}", _this->name, val);
-
-        // Receive loop
-        while (true) {
-            // Read samples
-            ssize_t BufferRead = iio_buffer_refill(rxbuf);
-            iio_device_reg_read(_this->dev, 0x80000088, &val);
-            if (val & 4) {
-                flog::warn("PlutoSDRSourceModule '{0}': Underflow!", _this->name);
-                _this->underflow=1;
-                iio_device_reg_write(_this->dev, 0x80000088, val);
+        flog::info("PlutoSDR kernel_buffers={} block_bytes={} decoder={}", kernelBuffers.load(),
+            capacity, iqmodeId != 2 ? "VOLK" : pluto::Cs12::supportsAvx2() ? "AVX2" : "scalar");
+        flog::info("PlutoSDR startup pre_open={} baseline={} overflow={} clear_pending={}",
+            beforeOpen.load(), baseline.load(), startupOverflow.load(), (int)clearPending.load());
+        {
+            std::lock_guard<std::mutex> guard(bufferMutex);
+            activeBuffer = buffer;
+        }
+        std::thread consumer(&PlutoSDRSourceModule::consume, this, std::ref(queue));
+        // Keep synchronous control transactions out of the refill path. The
+        // mutex protects only the timer and statistics, never an IIO operation.
+        std::mutex statusMutex;
+        std::condition_variable statusWake;
+        bool done = false;
+        double peakPollMs = 0;
+        std::thread statusThread{[&] {
+            std::unique_lock<std::mutex> lock(statusMutex);
+            while (!statusWake.wait_for(lock, std::chrono::milliseconds(500), [&] { return done; })) {
+                lock.unlock();
+                auto begin = Clock::now();
+                pollStatus();
+                double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                lock.lock();
+                peakPollMs = (std::max)(peakPollMs, ms);
             }
-            else
-                _this->underflow=0;
-
-            if ((_this->rfId == 1) && (Mode == 1))    
-                iio_device_reg_read(_this->phy, 0x0000005F, &val);    
-            else
-                iio_device_reg_read(_this->phy, 0x0000005E, &val);    
-            _this->overgain=val&1;
-            if(_this->overgain)
-                flog::warn("PlutoSDRSourceModule '{0}': Overdive!", _this->name);
-            if (_this->iqmodeId == 0) {
-                int16_t* buf = (int16_t*)iio_buffer_start(rxbuf);
-                if (buf) {
-                    volk_16i_s32f_convert_32f((float*)_this->stream.writeBuf, buf, 2048.0f, blockSize * 2 /* BufferRead/(2*sizeof(int16_t))*/);
-                    if (!_this->stream.swap(blockSize)) { break; };
-                }
+        }};
+        uint64_t bytes = 0, shorts = 0, previous = 0;
+        unsigned refills = 0, slow = 0;
+        double sumMs = 0, maxMs = 0;
+        const double budgetMs = 1000.0 * capacity / (samplerate * (iqmodeId == 2 ? 3.0 : step));
+        auto startTime = Clock::now(), report = startTime;
+        while (running) {
+            auto* slot = queue.acquire();
+            if (!slot || !running) break;
+            auto begin = Clock::now();
+            auto n = iio_buffer_refill(buffer);
+            double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+            sumMs += ms;
+            maxMs = (std::max)(maxMs, ms);
+            ++refills;
+            if (ms > 2 * budgetMs) ++slow;
+            if (!running) break;
+            if (n <= 0 || (size_t)n > capacity || n % step != 0 || iio_buffer_step(buffer) != (ptrdiff_t)step) {
+                failed = true;
+                flog::error("PlutoSDR: invalid refill length {}", (int64_t)n);
+                break;
             }
-            else {
-
-                int8_t* buf = (int8_t*)iio_buffer_start(rxbuf);
-                if (buf) {
-                    volk_8i_s32f_convert_32f((float*)_this->stream.writeBuf, buf, 128.0f, blockSize * 2);
-                    if (!_this->stream.swap(blockSize)) { break; };
+            if ((size_t)n != capacity) ++shorts;
+            std::memcpy(slot->data.data(), iio_buffer_start(buffer), n);
+            queue.publish(n);
+            bytes += n;
+            auto now = Clock::now();
+            double seconds = std::chrono::duration<double>(now - report).count();
+            if (seconds >= 1.0) {
+                uint64_t total = delivered.load();
+                rate = (total - previous) / (seconds * 1e6);
+                previous = total;
+                report = now;
+                double pollMs;
+                {
+                    std::lock_guard<std::mutex> guard(statusMutex);
+                    pollMs = peakPollMs;
+                    peakPollMs = 0;
                 }
+                char line[512];
+                snprintf(line, sizeof(line), "PlutoRX %s target=%d elapsed=%.6f bytes=%llu delivered=%llu MS/s=%.3f short=%llu waits=%llu overflow=%u sync=%u gaps=%u startup=%d clear_pending=%d "
+                    "buffers=%d refills=%u avg_ms=%.3f peak_ms=%.3f slow=%u poll_ms=%.3f pre_open=%d baseline=%d",
+                    iqmodeselect.key(iqmodeId).c_str(), samplerate, std::chrono::duration<double>(now - startTime).count(),
+                    (unsigned long long)bytes, (unsigned long long)total, rate.load(), (unsigned long long)shorts,
+                    (unsigned long long)queue.waits, overflows.load(), markers.load(), gaps.load(), startupOverflow.load(), (int)clearPending.load(),
+                    kernelBuffers.load(), refills, sumMs / refills, maxMs, slow, pollMs, beforeOpen.load(), baseline.load());
+                refills = slow = 0;
+                sumMs = maxMs = 0;
+                flog::info("{}", line);
             }
         }
-
-        // Stop streaming
-        iio_channel_disable(rx0_i);
-        iio_channel_disable(rx0_q);
-        // flog::info("PlutoSDRSourceModule '{0}': iqmode: {1}!", _this->name, _this->iqmodeId);
-        //  Free buffer
-        iio_buffer_destroy(rxbuf);
+        queue.close();
+        {
+            std::lock_guard<std::mutex> guard(statusMutex);
+            done = true;
+        }
+        statusWake.notify_one();
+        statusThread.join();
+        consumer.join();
+        {
+            std::lock_guard<std::mutex> guard(bufferMutex);
+            activeBuffer = nullptr;
+        }
+        iio_buffer_destroy(buffer);
+        iio_channel_disable(i);
+        iio_channel_disable(q);
     }
 
     std::string name;
@@ -672,12 +782,18 @@ private:
     iio_device* dev = NULL;
     iio_channel* rxLO = NULL;
     iio_channel* rxChan = NULL;
-    bool running = false;
+    std::atomic<bool> running{false}, failed{false}, locked{false};
+    std::atomic<unsigned> overflows{0}, markers{0}, gaps{0};
+    std::atomic<uint64_t> delivered{0};
+    std::atomic<double> rate{0};
+    std::mutex bufferMutex;
+    iio_buffer* activeBuffer = nullptr;
+    bool secondChannel = false;
 
     std::string devDesc = "";
     std::string uri = "";
 
-    double freq;
+    double freq = 0;
     int samplerate = 4000000;
     int bandwidth = 0;
     float gain = -1;
@@ -688,8 +804,12 @@ private:
     int gmId = 0;
     int rfId = 0;
     int iqmodeId = 0;
-    int underflow=0;
-    int overgain=0;
+    bool deepBuffers = true;
+    std::atomic<int> kernelBuffers{-1};
+    std::atomic<bool> clearPending{false};
+    std::atomic<int> beforeOpen{-1}, baseline{-1};
+    std::atomic<int> startupOverflow{-1};
+    std::atomic<int> overflow{-1}, overgain{-1};
 
     OptionList<std::string, std::string> devices;
     OptionList<int, double> samplerates;
