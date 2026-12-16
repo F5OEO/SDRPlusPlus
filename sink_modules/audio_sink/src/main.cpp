@@ -4,8 +4,8 @@
 #include <signal_path/signal_path.h>
 #include <signal_path/sink.h>
 #include <dsp/sink/null_sink.h>
-#include <dsp/buffer/packer.h>
-#include <dsp/convert/stereo_to_mono.h>
+#include <dsp/sink/handler_sink.h>
+#include "playback_fifo.h"
 #include <utils/flog.h>
 #include <RtAudio.h>
 #include <config.h>
@@ -17,7 +17,7 @@ SDRPP_MOD_INFO{
     /* Name:            */ "audio_sink",
     /* Description:     */ "Audio sink module for SDR++",
     /* Author:          */ "Ryzerth",
-    /* Version:         */ 0, 1, 0,
+    /* Version:         */ 0, 1, 1,
     /* Max instances    */ 1
 };
 
@@ -29,9 +29,15 @@ public:
         _stream = stream;
         _streamName = streamName;
         ns.init(_stream->sinkOut);
-        s2m.init(_stream->sinkOut);
-        monoPacker.init(&s2m.out, 512);
-        stereoPacker.init(_stream->sinkOut, 512);
+        writer.init(_stream->sinkOut, [](dsp::stereo_t* frames, int count, void* ctx) {
+            auto* self = static_cast<AudioSink*>(ctx);
+            self->fifo.push(frames, count);
+            unsigned played = self->fifo.framesPlayed();
+            if (played - self->lastReport >= self->reportInterval) {
+                self->lastReport = played;
+                flog::info("Audio playback: {} frames, {} starvation events", played, self->fifo.starvations());
+            }
+        }, this);
 
 #if RTAUDIO_VERSION_MAJOR >= 6
         audio.setErrorCallback(&errorCallback);
@@ -160,7 +166,7 @@ public:
         _stream->setSampleRate(sampleRate);
 
         if (running) { doStop(); }
-        if (running) { doStart(); }
+        if (running) { running = doStart(); }
     }
 
     void menuHandler() {
@@ -187,7 +193,7 @@ public:
             _stream->setSampleRate(sampleRate);
             if (running) {
                 doStop();
-                doStart();
+                running = doStart();
             }
             if (!selectedDevName.empty()) {
                 config.acquire();
@@ -227,17 +233,25 @@ private:
         parameters.nChannels = 2;
         unsigned int bufferFrames = sampleRate / 60;
         RtAudio::StreamOptions opts;
-        opts.flags = RTAUDIO_MINIMIZE_LATENCY;
+        opts.numberOfBuffers = 4;
         opts.streamName = _streamName;
 
         // Start the stream
         try {
             audio.openStream(&parameters, NULL, RTAUDIO_FLOAT32, sampleRate, &bufferFrames, &callback, this, &opts);
-            stereoPacker.setSampleCount(bufferFrames);
+            if (!audio.isStreamOpen()) return false;
+            lastReport = 0;
+            reportInterval = 5 * sampleRate;
+            fifo.reset(sampleRate, bufferFrames);
             audio.startStream();
-            stereoPacker.start();
+            if (!audio.isStreamRunning()) {
+                audio.closeStream();
+                return false;
+            }
+            writer.start();
         }
         catch (const std::exception& e) {
+            if (audio.isStreamOpen()) audio.closeStream();
             flog::error("Could not open audio device {0}", e.what());
             return false;
         }
@@ -248,31 +262,24 @@ private:
 
     void doStop() {
         ns.stop();
-        s2m.stop();
-        monoPacker.stop();
-        stereoPacker.stop();
-        monoPacker.out.stopReader();
-        stereoPacker.out.stopReader();
-        if (audio.isStreamRunning()) { audio.stopStream(); }
-        if (audio.isStreamOpen()) { audio.closeStream(); }
-        monoPacker.out.clearReadStop();
-        stereoPacker.out.clearReadStop();
+        fifo.stop();
+        writer.stop();
+        if (audio.isStreamRunning()) audio.stopStream();
+        if (audio.isStreamOpen()) {
+            audio.closeStream();
+            flog::info("Audio playback starvation events: {}", fifo.starvations());
+        }
     }
 
-    static int callback(void* outputBuffer, void* inputBuffer, unsigned int nBufferFrames, double streamTime, RtAudioStreamStatus status, void* userData) {
-        AudioSink* _this = (AudioSink*)userData;
-        int count = _this->stereoPacker.out.read();
-        if (count < 0) { return 0; }
-
-        memcpy(outputBuffer, _this->stereoPacker.out.readBuf, nBufferFrames * sizeof(dsp::stereo_t));
-        _this->stereoPacker.out.flush();
+    static int callback(void* output, void*, unsigned int frames, double, RtAudioStreamStatus, void* ctx) {
+        static_cast<AudioSink*>(ctx)->fifo.render(static_cast<dsp::stereo_t*>(output), frames);
         return 0;
     }
 
     SinkManager::Stream* _stream;
-    dsp::convert::StereoToMono s2m;
-    dsp::buffer::Packer<float> monoPacker;
-    dsp::buffer::Packer<dsp::stereo_t> stereoPacker;
+    unsigned lastReport = 0, reportInterval = 0;
+    PlaybackFifo<dsp::stereo_t> fifo;
+    dsp::sink::Handler<dsp::stereo_t> writer;
     dsp::sink::Null<dsp::stereo_t> ns;
 
     std::string selectedDevName;
