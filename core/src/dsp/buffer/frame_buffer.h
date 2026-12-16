@@ -1,5 +1,6 @@
 #pragma once
 #include "../block.h"
+#include <utility>
 #define TEST_BUFFER_SIZE 32
 
 // IMPORTANT: THIS IS TRASH AND MUST BE REWRITTEN IN THE FUTURE
@@ -82,7 +83,9 @@ namespace dsp::buffer {
 
                 // Write one to output buffer and unlock in preparation to swap buffers
                 int count = sizes[readCur];
-                memcpy(out.writeBuf, buffers[readCur], count * sizeof(T));
+                // Both internal buffers use the same capacity and allocator.
+                // Return the idle output allocation to the ring before unlocking.
+                std::swap(out.writeBuf, buffers[readCur]);
                 readCur++;
                 readCur = ((readCur) % TEST_BUFFER_SIZE);
                 lck.unlock();
