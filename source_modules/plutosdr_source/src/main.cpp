@@ -568,7 +568,7 @@ private:
             const auto* block = queue.read();
             if (!block) break;
             for (size_t pos = 0; pos < block->bytes && running;) {
-                size_t bytes = std::min(block->bytes - pos, width * 65536);
+                size_t bytes = (std::min)(block->bytes - pos, width * 65536);
                 const auto* src = block->data.data() + pos;
                 size_t count = bytes / width;
                 if (iqmodeId == 0) {
@@ -694,7 +694,7 @@ private:
         std::condition_variable statusWake;
         bool done = false;
         double peakPollMs = 0;
-        std::thread statusThread([&] {
+        std::thread statusThread{[&] {
             std::unique_lock<std::mutex> lock(statusMutex);
             while (!statusWake.wait_for(lock, std::chrono::milliseconds(500), [&] { return done; })) {
                 lock.unlock();
@@ -702,9 +702,9 @@ private:
                 pollStatus();
                 double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
                 lock.lock();
-                peakPollMs = std::max(peakPollMs, ms);
+                peakPollMs = (std::max)(peakPollMs, ms);
             }
-        });
+        }};
         uint64_t bytes = 0, shorts = 0, previous = 0;
         unsigned refills = 0, slow = 0;
         double sumMs = 0, maxMs = 0;
@@ -717,7 +717,7 @@ private:
             auto n = iio_buffer_refill(buffer);
             double ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
             sumMs += ms;
-            maxMs = std::max(maxMs, ms);
+            maxMs = (std::max)(maxMs, ms);
             ++refills;
             if (ms > 2 * budgetMs) ++slow;
             if (!running) break;

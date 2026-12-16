@@ -34,7 +34,7 @@ namespace pluto {
             while (bytes || used == sizeof(carry)) {
                 const uint8_t* b = src;
                 if (used || bytes < sizeof(carry)) {
-                    size_t n = std::min(bytes, sizeof(carry) - used);
+                    size_t n = (std::min)(bytes, sizeof(carry) - used);
                     std::memcpy(carry + used, src, n);
                     used += n;
                     src += n;

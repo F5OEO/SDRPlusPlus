@@ -13,7 +13,7 @@ class PlaybackFifo {
 public:
     // Called with both sides stopped. Cover a 50 ms IIO refill plus scheduling jitter.
     void reset(unsigned rate, unsigned period) {
-        threshold = std::max(rate / 12, 2 * period);
+        threshold = (std::max)(rate / 12, 2 * period);
         unsigned size = 1;
         while (size < 2 * threshold) size *= 2;
         data.resize(size);
@@ -35,7 +35,7 @@ public:
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            unsigned n = std::min({count, room, mask + 1 - (w & mask)});
+            unsigned n = (std::min)({count, room, mask + 1 - (w & mask)});
             std::memcpy(&data[w & mask], src, n * sizeof(Frame));
             src += n;
             count -= n;
@@ -50,9 +50,9 @@ public:
         unsigned r = head.load(std::memory_order_relaxed);
         unsigned ready = tail.load(std::memory_order_acquire) - r;
         if (!primed && ready >= threshold) primed = true;
-        unsigned n = primed ? std::min(ready, count) : 0;
+        unsigned n = primed ? (std::min)(ready, count) : 0;
         if (n) {
-            unsigned first = std::min(n, mask + 1 - (r & mask));
+            unsigned first = (std::min)(n, mask + 1 - (r & mask));
             std::memcpy(dst, &data[r & mask], first * sizeof(Frame));
             if (first < n) std::memcpy(dst + first, data.data(), (n - first) * sizeof(Frame));
             head.store(r + n, std::memory_order_release);
